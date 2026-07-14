@@ -1,0 +1,1540 @@
+-- Shoot.lua.txt  -- 版本 1.2
+
+local CS = CS
+local util = require 'xlua.util'
+
+-- ========== BGM（从 AB 加载）==========
+local BGM = {}
+
+function BGM.Play()
+    CS.AssetBundleBGMLoader.PlayBGM()
+end
+
+function BGM.Stop()
+    CS.AssetBundleBGMLoader.StopBGM()
+end
+
+function BGM.SetVolume(v)
+    CS.AssetBundleBGMLoader.SetVolume(v)
+end
+
+-- 全游戏 BGM：Lua 加载完即播放
+BGM.Play()
+-- ========== 子弹 AB 热更 ==========
+local BulletAB = {}
+
+function BulletAB.RefreshAll()
+    CS.AssetBundleBulletLoader.Reload()
+    local prefab = CS.AssetBundleBulletLoader.LoadBulletPrefab()
+    if prefab == nil then
+        CS.UnityEngine.Debug.LogError("[Bullet] Lua 刷新失败")
+        return
+    end
+    CS.UnityEngine.Debug.Log("[Bullet] Lua 已刷新 AB 子弹")
+end
+
+-- 进入 Game 场景后刷新（确保用 StreamingAssets 里最新 bullet）
+local SceneManager = CS.UnityEngine.SceneManagement.SceneManager
+SceneManager.sceneLoaded("+", function(scene, loadMode)
+    if scene.name == "Game" then
+        BulletAB.RefreshAll()
+    end
+end)
+-- ========== 聊天文本预制体 AB 热更 ==========
+local ChatAB = {}
+
+function ChatAB.ApplyPrefab()
+    local prefab = CS.AssetBundleChatLoader.LoadChatMsgPrefab()
+    if prefab == nil then
+        CS.UnityEngine.Debug.LogError("[Chat] ChatMsgPrefab AB 加载失败")
+        return
+    end
+
+    local cm = CS.ChatManager.Instance
+    if cm ~= nil then
+        cm.chatMsgPrefab = prefab
+        CS.UnityEngine.Debug.Log("[Chat] chatMsgPrefab 已切换为 AB 版本")
+    end
+end
+
+-- HotFix 脚本加载完成后立即应用（覆盖 Inspector 旧引用）
+ChatAB.ApplyPrefab()
+
+-- 若 ChatManager 晚于 Lua 初始化，进场景后再试一次
+local SceneManager = CS.UnityEngine.SceneManagement.SceneManager
+SceneManager.sceneLoaded("+", function(scene, loadMode)
+    ChatAB.ApplyPrefab()
+end)
+
+-- ========== 图片 & 材质 AB 热更（PlayerArrow + Black）==========
+local VisualAB = {}
+
+function VisualAB.ApplyAll()
+    -- 1. 小地图箭头预制体（含箭头图片）
+    CS.MiniMapPlayerDotService.Clear()
+
+    -- 2. Black 材质：对已加载的子弹预制体再套一次（若用了 AssetBundleBulletLoader）
+  pcall(function()
+        local bulletPrefab = CS.AssetBundleBulletLoader.LoadBulletPrefab()
+        if bulletPrefab ~= nil then
+            CS.AssetBundleVisualLoader.ApplyBlackMaterial(bulletPrefab)
+        end
+    end)
+
+    CS.UnityEngine.Debug.Log("[Visual] 图片/材质 AB 已应用")
+end
+
+function VisualAB.Reload()
+    CS.AssetBundleVisualLoader.ReloadAll()
+    VisualAB.ApplyAll()
+end
+
+-- HotFix 加载完成后执行
+VisualAB.ApplyAll()
+
+-- 进 Game 场景后再执行一次（MiniMapManager / GameManager 可能刚初始化）
+local SceneManager = CS.UnityEngine.SceneManagement.SceneManager
+SceneManager.sceneLoaded("+", function(scene, loadMode)
+    if scene.name == "Game" then
+         CS.MiniMapPlayerDotService.Clear()
+        -- VisualAB.ApplyAll() 里若还在 RefreshPlayerArrows，建议注释掉箭头刷新
+        VisualAB.ApplyAll()
+    end
+end)
+-- ========== 热更：游戏场景开始时播放 BGM ==========
+
+-- BGM：进入游戏场景时播放（不 hotfix GameManager）
+local SceneManager = CS.UnityEngine.SceneManagement.SceneManager
+
+local onSceneLoaded = function(scene, loadMode)
+    if scene.buildIndex == 1 then
+        BGM.Play()
+           end
+end
+
+SceneManager.sceneLoaded("+", onSceneLoaded)
+function BGM.Stop()
+    if BGM.source ~= nil then
+        BGM.source:Stop()
+    end
+end
+
+-- ========== VideoPopupMgr：带背景弹窗 / 纯文本分流 ==========
+local popupBgCache = {}
+setmetatable(popupBgCache, { __mode = "k" })  -- 弱引用，避免泄漏
+
+-- 获取或创建背景 Image
+local function getOrCreateBackground(self)
+    if popupBgCache[self] ~= nil then
+        return popupBgCache[self]
+    end
+
+    local tipPopup = self.tipPopup
+    local popupText = self.popupText
+    if tipPopup == nil or popupText == nil then
+        return nil
+    end
+
+    local root = tipPopup.transform
+    local bgTrans = root:Find("PopupBackground")
+
+    if bgTrans == nil then
+        -- 动态创建背景
+        local bgGo = CS.UnityEngine.GameObject("PopupBackground")
+        bgGo.transform:SetParent(root, false)
+
+        local rect = bgGo:AddComponent(typeof(CS.UnityEngine.RectTransform))
+        rect.anchorMin = CS.UnityEngine.Vector2(0.5, 0.5)
+        rect.anchorMax = CS.UnityEngine.Vector2(0.5, 0.5)
+        rect.pivot = CS.UnityEngine.Vector2(0.5, 0.5)
+        rect.sizeDelta = CS.UnityEngine.Vector2(720, 160)
+
+        local img = bgGo:AddComponent(typeof(CS.UnityEngine.UI.Image))
+        img.color = CS.UnityEngine.Color(0.08, 0.08, 0.12, 0.88)
+
+        bgTrans = bgGo.transform
+
+        -- 让文字显示在背景上方
+        popupText.transform:SetAsLastSibling()
+    end
+
+    popupBgCache[self] = bgTrans.gameObject
+    return popupBgCache[self]
+end
+
+-- 带背景弹窗样式（剧情 / 撤离成功）
+local function applyStoryPopupStyle(self)
+    local bg = getOrCreateBackground(self)
+    if bg ~= nil then
+        bg:SetActive(true)
+    end
+
+    local text = self.popupText
+    local textRect = text:GetComponent(typeof(CS.UnityEngine.RectTransform))
+
+    -- 居中大弹窗
+    textRect.anchorMin = CS.UnityEngine.Vector2(0.5, 0.5)
+    textRect.anchorMax = CS.UnityEngine.Vector2(0.5, 0.5)
+    textRect.pivot = CS.UnityEngine.Vector2(0.5, 0.5)
+    textRect.anchoredPosition = CS.UnityEngine.Vector2(2.5108, 168.48)
+    textRect.sizeDelta = CS.UnityEngine.Vector2(1115.96, 336.97)
+
+    text.alignment = CS.UnityEngine.TextAnchor.MiddleCenter
+    text.fontSize = 76
+    text.color = CS.UnityEngine.Color(217 / 255, 255 / 255, 252 / 255, 1)
+    text.fontStyle = CS.UnityEngine.FontStyle.Bold
+end
+
+-- 纯文本样式（仅 exitTriggerTip）
+local function applyPlainTextStyle(self)
+    local bg = getOrCreateBackground(self)
+    if bg ~= nil then
+        bg:SetActive(false)  -- 不显示背景
+    end
+
+    local text = self.popupText
+    local textRect = text:GetComponent(typeof(CS.UnityEngine.RectTransform))
+
+    -- 底部轻提示，类似原纯文本
+    textRect.anchorMin = CS.UnityEngine.Vector2(0.5, 0.5)
+    textRect.anchorMax = CS.UnityEngine.Vector2(0.5, 0.5)
+    textRect.pivot = CS.UnityEngine.Vector2(0.5, 0.5)
+   textRect.anchoredPosition = CS.UnityEngine.Vector2(2.5108, 168.48)
+    textRect.sizeDelta = CS.UnityEngine.Vector2(1115.96, 336.97)
+
+    text.alignment = CS.UnityEngine.TextAnchor.MiddleCenter
+    text.fontSize = 76
+    text.color = CS.UnityEngine.Color(1, 0.95, 0.4, 1)  
+    text.fontStyle = CS.UnityEngine.FontStyle.Normal
+end
+
+-- 热更 ShowPopup
+-- 轻提示文本（无背景）
+local PLAIN_TIPS = {
+    ["按E键拾取权限卡"] = true,
+    ["按F键放置"] = true,
+}
+
+util.hotfix_ex(CS.VideoPopupMgr, 'ShowPopup', function(self, content)
+    if content == self.exitTriggerTip or PLAIN_TIPS[content] then
+        applyPlainTextStyle(self)
+    else
+        applyStoryPopupStyle(self)
+    end
+    self:ShowPopup(content)
+end)
+-- ========== UIManager：登录前后按钮切换 ==========
+xlua.private_accessible(CS.UIManager)
+
+local function setStartPanelButtons(startPanel, showEnterGame)
+    local enterGo = startPanel:Find("EnterGameBtn").gameObject
+    local startGo = startPanel:Find("StartBtn").gameObject
+    enterGo:SetActive(showEnterGame)
+    startGo:SetActive(not showEnterGame)
+end
+
+-- 未登录状态：隐藏 EnterGameBtn，显示 StartBtn
+local function applyLoggedOutButtonState(self)
+    local startPanel = self.transform:Find("StartPanel")
+    if startPanel ~= nil then
+        setStartPanelButtons(startPanel, false)
+    end
+end
+
+-- 已登录状态：显示 EnterGameBtn，隐藏 StartBtn
+local function applyLoggedInButtonState(self)
+    local startPanel = self.transform:Find("StartPanel")
+    if startPanel ~= nil then
+        setStartPanelButtons(startPanel, true)
+    end
+end
+
+-- 热更 Start：先走原逻辑，再隐藏 EnterGameBtn
+util.hotfix_ex(CS.UIManager, 'Start', function(self)
+    self:Start()
+    applyLoggedOutButtonState(self)
+end)
+
+-- 热更登录回调：先走原逻辑，登录成功后再切按钮
+-- 热更登录回调：切按钮 + 后台预加载 Game
+util.hotfix_ex(CS.UIManager, 'OnHandleLogin', function(self, returnCode)
+    self:OnHandleLogin(returnCode)
+    if returnCode == CS.Common.ReturnCode.Success then
+        applyLoggedInButtonState(self)
+        startPreloadGameScene()
+    end
+end)
+
+-- 热更注销回调：注销成功后恢复未登录按钮状态（可选但建议）
+util.hotfix_ex(CS.UIManager, 'OnHandleDelete', function(self, returnCode)
+    self:OnHandleDelete(returnCode)
+    if returnCode == CS.Common.ReturnCode.Success then
+        applyLoggedOutButtonState(self)
+    end
+end)
+
+-- UIManager.Start 可能已经执行过了，补做一次
+local uiMgr = CS.UnityEngine.Object.FindObjectOfType(typeof(CS.UIManager))
+if uiMgr ~= nil then
+    applyLoggedOutButtonState(uiMgr)
+end
+
+-- ========== 任务进度系统 QuestProgressManager ==========
+xlua.private_accessible(CS.QuestProgressManager)
+
+local Quest = {
+    steps = {
+        { title = "任务 1/5", desc = "找到权限卡",           target = "Key1",                 completeTip = "" },
+        { title = "任务 2/5", desc = "使用权限卡开启闸机",           target = "Key1Item",             completeTip = "权限卡已放置，机关启动！" },
+        { title = "任务 3/5", desc = "修复能源线路",         target = "MiniGameTriggerArea",  completeTip = "能源线路修复完成！" },
+        { title = "任务 4/5", desc = "修复电力系统",         target = "Key2",                 completeTip = "电力系统已恢复！" },
+        { title = "任务 5/5", desc = "登入火箭，安全撤离",   target = "out",                  completeTip = "任务完成，快撤离！" },
+    },
+    uiBuilt = false,
+    stepLabels = {}, 
+}
+
+local function getQuestMgr()
+    return CS.QuestProgressManager.Instance
+end
+
+local function getStepInfo(step)
+    return Quest.steps[step]
+end
+local function findMainCanvas()
+    local go = CS.UnityEngine.GameObject.Find("Canvas")
+    if go ~= nil then
+        local c = go:GetComponent(typeof(CS.UnityEngine.Canvas))
+        if c ~= nil then return c end
+    end
+    local all = CS.UnityEngine.Object.FindObjectsOfType(typeof(CS.UnityEngine.Canvas))
+    for i = 0, all.Length - 1 do
+        local c = all[i]
+        if c.renderMode == CS.UnityEngine.RenderMode.ScreenSpaceOverlay then
+            return c
+        end
+    end
+    return CS.UnityEngine.Object.FindObjectOfType(typeof(CS.UnityEngine.Canvas))
+end
+-- 动态创建左上角任务面板
+
+local function ensureQuestUI(mgr)
+    if Quest.uiBuilt then return end
+    if mgr == nil then return end
+
+    Quest.stepLabels = {}
+
+    -- 优先用场景里 QuestTaskPanel 下的 Text（排除 title/desc）
+    if mgr.taskPanel ~= nil then
+        local tf = mgr.taskPanel.transform
+        for i = 0, tf.childCount - 1 do
+            local child = tf:GetChild(i)
+            local goName = child.gameObject.name
+            if goName ~= "taskTitleText" and goName ~= "taskDescText" then
+                local txt = child:GetComponent(typeof(CS.UnityEngine.UI.Text))
+                if txt ~= nil then
+                    Quest.stepLabels[#Quest.stepLabels + 1] = txt
+                end
+            end
+        end
+    end
+
+    -- 不足 5 行则动态补齐（完整兜底）
+    if #Quest.stepLabels < #Quest.steps then
+        local canvas = findMainCanvas()
+        if canvas == nil then
+            CS.UnityEngine.Debug.LogWarning("[Quest] 找不到 Canvas")
+            return
+        end
+
+        local panel = mgr.taskPanel
+        if panel == nil then
+            panel = CS.UnityEngine.GameObject("QuestTaskPanel")
+            panel.transform:SetParent(canvas.transform, false)
+            panel.transform:SetAsLastSibling()
+            local rect = panel:AddComponent(typeof(CS.UnityEngine.RectTransform))
+            rect.anchorMin = CS.UnityEngine.Vector2(0, 1)
+            rect.anchorMax = CS.UnityEngine.Vector2(0, 1)
+            rect.pivot = CS.UnityEngine.Vector2(0, 1)
+            rect.anchoredPosition = CS.UnityEngine.Vector2(16, -16)
+            rect.sizeDelta = CS.UnityEngine.Vector2(360, 200)
+            mgr.taskPanel = panel
+        end
+
+        local font = CS.UnityEngine.Resources.GetBuiltinResource(typeof(CS.UnityEngine.Font), "Arial.ttf")
+        Quest.stepLabels = {}
+
+        for i = 1, #Quest.steps do
+            local row = CS.UnityEngine.GameObject("Step_" .. i)
+            row.transform:SetParent(panel.transform, false)
+            local rowRect = row:AddComponent(typeof(CS.UnityEngine.RectTransform))
+            rowRect.anchorMin = CS.UnityEngine.Vector2(0, 1)
+            rowRect.anchorMax = CS.UnityEngine.Vector2(1, 1)
+            rowRect.pivot = CS.UnityEngine.Vector2(0, 1)
+            rowRect.anchoredPosition = CS.UnityEngine.Vector2(12, -12 - (i - 1) * 36)
+            rowRect.sizeDelta = CS.UnityEngine.Vector2(-24, 32)
+
+            local txt = row:AddComponent(typeof(CS.UnityEngine.UI.Text))
+            txt.font = font
+            txt.fontSize = 18
+            txt.alignment = CS.UnityEngine.TextAnchor.MiddleLeft
+            txt.raycastTarget = false
+            Quest.stepLabels[i] = txt
+        end
+    end
+
+    Quest.uiBuilt = true
+    CS.UnityEngine.Debug.Log("[Quest] UI 就绪, stepLabels=" .. tostring(#Quest.stepLabels))
+end
+local function showTimedStoryPopup(vpm, content)
+    if vpm == nil then return end
+    vpm:ShowPopup(content)
+    local delay = vpm.popupAutoCloseDelay
+    if delay == nil or delay <= 0 then delay = 3 end
+    local co = util.cs_generator(function()
+        coroutine.yield(CS.UnityEngine.WaitForSeconds(delay))
+        vpm:HidePopup()
+    end)
+    vpm:StartCoroutine(co)
+end
+
+-- 刷新 UI
+util.hotfix_ex(CS.QuestProgressManager, 'RefreshTaskUI', function(self)
+    ensureQuestUI(self)
+    if self.taskPanel == nil then
+        CS.UnityEngine.Debug.LogWarning("[Quest] taskPanel 为空")
+        return
+    end
+
+    if self.currentStep > CS.QuestProgressManager.MaxStep then
+        self.taskPanel:SetActive(false)
+        return
+    end
+
+    self.taskPanel:SetActive(true)
+
+    -- 标题 + 描述（注意用 self，不是 mgr）
+    if self.taskTitleText ~= nil and self.taskDescText ~= nil then
+        local info = getStepInfo(self.currentStep)
+        if info ~= nil then
+            self.taskTitleText.text = info.title
+            self.taskDescText.text = info.desc
+        end
+    end
+
+    -- 5 行任务列表
+    for i = 1, #Quest.steps do
+        local txt = Quest.stepLabels[i]
+        if txt == nil then break end
+        local s = Quest.steps[i]
+        if i < self.currentStep then
+            txt.text = "✓ " .. s.desc
+            txt.color = CS.UnityEngine.Color(0.5, 0.9, 0.5, 1)
+        elseif i == self.currentStep then
+            txt.text = "▶ " .. s.desc
+            txt.color = CS.UnityEngine.Color(1, 0.85, 0.2, 1)
+        else
+            txt.text = "○ " .. s.desc
+            txt.color = CS.UnityEngine.Color(0.6, 0.65, 0.7, 0.8)
+        end
+    end
+
+    CS.UnityEngine.Debug.Log("[Quest] Refresh step=" .. tostring(self.currentStep))
+end)
+-- 服务器同步后全员更新
+util.hotfix_ex(CS.QuestProgressManager, 'ApplySyncedStep', function(self, step)
+    if step == nil or step <= self.currentStep then return end
+
+    local finishedInfo = getStepInfo(self.currentStep)
+    self.currentStep = step
+
+    -- 全部完成（step=6）：立刻隐藏
+    if step > CS.QuestProgressManager.MaxStep then
+        if self.taskPanel ~= nil then self.taskPanel:SetActive(false) end
+        CS.UnityEngine.Debug.Log("[Quest] 全部完成，隐藏任务面板")
+        return
+    end
+
+    self:RefreshTaskUI()
+
+    local vpm = CS.UnityEngine.Object.FindObjectOfType(typeof(CS.VideoPopupMgr))
+    if finishedInfo ~= nil and finishedInfo.completeTip ~= "" and vpm ~= nil then
+        showTimedStoryPopup(vpm, finishedInfo.completeTip)
+    end
+
+    CS.UnityEngine.Debug.Log("[Quest] 同步到步骤 " .. tostring(step))
+end)
+-- 请求服务器推进（多人只需完成一次，服务器去重）
+util.hotfix_ex(CS.QuestProgressManager, 'TryRequestAdvance', function(self)
+    if self.currentStep > CS.QuestProgressManager.MaxStep then return end
+
+    local nextStep = self.currentStep + 1
+    local data = CS.System.Collections.Generic.Dictionary(CS.System.Byte, CS.System.Object)()
+    data:Add(CS.System.Convert.ToByte(CS.Common.ParameterCode.QuestStep), nextStep)
+
+    CS.PhotonManager.instance.Peer:OpCustom(
+        CS.System.Convert.ToByte(CS.Common.OperationCode.SyncQuestStep),
+        data,
+        true
+    )
+end)
+
+-- 进入 Game 场景初始化
+util.hotfix_ex(CS.QuestProgressManager, 'Start', function(self)
+    self:RefreshTaskUI()
+end)
+util.hotfix_ex(CS.QuestProgressManager, 'Start', function(self)
+    CS.UnityEngine.Debug.Log("[Quest] Start 调用 RefreshTaskUI")
+    self:RefreshTaskUI()
+end)
+-- ===== 各步骤完成检测（挂到已有同步事件上）=====
+
+-- ① 找到权限卡
+
+-- ② 放置权限卡（Disc1 / stationId=1，按你场景实际 ID 改）
+local function isDisc1Station(station)
+    if station == nil then return false end
+    if station.targetMechanism ~= nil and station.targetMechanism.loadingCanvas ~= nil then
+        return station.targetMechanism.loadingCanvas.name == "LoadingCanvas1"
+    end
+    return string.find(station.gameObject.name, "Disc1") ~= nil
+end
+
+util.hotfix_ex(CS.PlacementStation, 'OnItemPlaced', function(self, itemData)
+    self:OnItemPlaced(itemData)
+    local qm = getQuestMgr()
+    if qm ~= nil and qm.currentStep == 2 and isDisc1Station(self) then
+        qm:TryRequestAdvance()
+    end
+end)
+
+-- ③ 修复能源线路（小游戏全员同步）
+util.hotfix_ex(CS.WorldSyncManager, 'OnSyncMiniGameComplete', function(self)
+    self:OnSyncMiniGameComplete()
+    local qm = getQuestMgr()
+    if qm ~= nil and qm.currentStep == 3 then
+        qm:TryRequestAdvance()
+    end
+end)
+-- ④ 任务4：Key2 一触发即完成（先推进任务，再启动机关，避免 C# 异常打断任务）
+util.hotfix_ex(CS.WorldSyncManager, 'OnSyncActivateDisc2', function(self)
+    local qm = getQuestMgr()
+    if qm ~= nil and qm.currentStep == 4 then
+        CS.UnityEngine.Debug.Log("[Quest] Key2 触发，完成任务4")
+
+        qm:TryRequestAdvance()   -- 同步服务器 step=5
+
+        -- 不要用 ApplySyncedStep(5)，避免弹窗/协程报错
+        qm.currentStep = 5
+        qm:RefreshTaskUI()
+
+        CS.UnityEngine.Debug.Log("[Quest] 任务4完成 -> 当前 step=5")
+    end
+
+    -- C# 原逻辑放后面，且用 pcall 包住，任务已完成就不怕这里报错
+    local ok, err = pcall(function()
+        self:OnSyncActivateDisc2()
+    end)
+    if not ok then
+        CS.UnityEngine.Debug.LogWarning("[Quest] OnSyncActivateDisc2 C# 异常: " .. tostring(err))
+    end
+end)
+-- ⑤ 登入火箭撤离：完成第 5 步并立刻隐藏任务 UI
+util.hotfix_ex(CS.VideoPopupMgr, 'OnSyncEvacuationSuccess', function(self)
+    local qm = getQuestMgr()
+    if qm ~= nil and qm.currentStep == 5 then
+        -- 先本地标记完成并隐藏，不等服务器回包
+        qm.currentStep = CS.QuestProgressManager.MaxStep + 1  -- 6 = 全部完成
+        if qm.taskPanel ~= nil then
+            qm.taskPanel:SetActive(false)
+        end
+        qm:TryRequestAdvance()  -- 同步给其他人（nextStep=6）
+        CS.UnityEngine.Debug.Log("[Quest] 第5步完成，任务面板已隐藏")
+    end
+
+    self:OnSyncEvacuationSuccess()  -- 再播撤离视频
+end)
+
+-- ========== UIManager 异步场景切换（Main → Game）==========
+local GAME_SCENE_INDEX = 1
+local MIN_LOADING_TIME = 0.6          -- 过场至少显示 0.6 秒
+local sceneLoading = false              -- 是否正在异步切场景
+local gameScenePreloadOp = nil          -- 登录后预加载句柄
+
+local function startPreloadGameScene()
+    if gameScenePreloadOp ~= nil then
+        return
+    end
+    gameScenePreloadOp = CS.UnityEngine.SceneManagement.SceneManager.LoadSceneAsync(GAME_SCENE_INDEX)
+    gameScenePreloadOp.allowSceneActivation = false
+    CS.UnityEngine.Debug.Log("开始后台预加载 Game 场景")
+end
+
+local function getLoadingUI(self)
+    local loadingPanel = self.transform:Find("LoadingPanel")
+    if loadingPanel == nil then
+        return nil, nil
+    end
+    local fillTrans = loadingPanel:Find("Fill")
+    local fillImg = fillTrans ~= nil and fillTrans:GetComponent(typeof(CS.UnityEngine.UI.Image)) or nil
+    return loadingPanel, fillImg
+end
+
+local function showLoadingImmediately(self)
+    local startPanel = self.transform:Find("StartPanel")
+    if startPanel ~= nil then
+        startPanel.gameObject:SetActive(false)
+    end
+
+    local loadingPanel, fillImg = getLoadingUI(self)
+    if loadingPanel ~= nil then
+        loadingPanel.gameObject:SetActive(true)
+    end
+    if fillImg ~= nil then
+        fillImg.fillAmount = 0
+    end
+end
+
+local function runAsyncLoadScene(self)
+    local _, fillImg = getLoadingUI(self)
+
+    local co = util.cs_generator(function()
+        -- 等 1～2 帧，确保 LoadingPanel 先渲染出来
+        coroutine.yield(CS.UnityEngine.WaitForEndOfFrame())
+        coroutine.yield(CS.UnityEngine.WaitForEndOfFrame())
+
+        local op = gameScenePreloadOp
+        if op == nil then
+            op = CS.UnityEngine.SceneManagement.SceneManager.LoadSceneAsync(GAME_SCENE_INDEX)
+            op.allowSceneActivation = false
+        end
+
+        local elapsed = 0
+        while not op.isDone do
+            elapsed = elapsed + CS.UnityEngine.Time.unscaledDeltaTime
+
+            local progress = op.progress / 0.9
+            if progress > 1 then
+                progress = 1
+            end
+            if fillImg ~= nil then
+                fillImg.fillAmount = progress
+            end
+
+            -- 加载到 90% 且过场时间够了，才激活场景
+            if op.progress >= 0.9 and elapsed >= MIN_LOADING_TIME then
+                op.allowSceneActivation = true
+            end
+
+            coroutine.yield(nil)
+        end
+
+        gameScenePreloadOp = nil
+        sceneLoading = false
+    end)
+
+    self:StartCoroutine(co)
+end
+
+-- 禁用原版 Update 里的同步 LoadScene
+util.hotfix_ex(CS.UIManager, 'Update', function(self)
+    if sceneLoading then
+        return
+    end
+    self:Update()
+end)
+
+-- 进入游戏：立刻显示过场 + 异步加载
+util.hotfix_ex(CS.UIManager, 'OnEnterGameBtnClick', function(self)
+    if sceneLoading then
+        return
+    end
+    sceneLoading = true
+    showLoadingImmediately(self)
+    runAsyncLoadScene(self)
+end)
+
+-- ========== Boss：LoadingCanvas2 加载完成后再生成 ==========
+xlua.private_accessible(CS.EnemyManager)
+
+local BOSS_ENEMY_NAME = "3"          -- 与 Game 场景 EnemyManager 里 Boss 的 enemyName 一致
+local bossSpawned = false
+
+-- 找到 Boss 配置
+local function findBossSetting(mgr)
+    if mgr == nil or mgr.enemySettings == nil then
+        return nil
+    end
+    for i = 0, mgr.enemySettings.Count - 1 do
+        local s = mgr.enemySettings[i]
+        if s.enemyName == BOSS_ENEMY_NAME then
+            return s
+        end
+    end
+    return nil
+end
+
+-- Boss 出生点：优先场景里的 BossPoint，否则用配置坐标
+local function getBossSpawnPos(mgr)
+    local bossPoint = CS.UnityEngine.GameObject.Find("BossPoint")
+    if bossPoint ~= nil then
+        return bossPoint.transform.position
+    end
+    local setting = findBossSetting(mgr)
+    if setting ~= nil and setting.spawnPoints ~= nil and setting.spawnPoints.Length > 0 then
+        return setting.spawnPoints[0]
+    end
+    return CS.UnityEngine.Vector3(245.95, 79, 309.93)
+end
+
+-- 主机生成 Boss
+local function spawnBossOnHost(mgr)
+    if bossSpawned then
+        return
+    end
+    if mgr == nil or CS.PhotonManager.Instance == nil or not CS.PhotonManager.Instance.IsHost then
+        return
+    end
+
+    local setting = findBossSetting(mgr)
+    if setting == nil or setting.enemyPrefab == nil then
+        CS.UnityEngine.Debug.LogError("找不到 Boss 敌人配置")
+        return
+    end
+
+    local spawnPos = getBossSpawnPos(mgr)
+    local enemyObj = CS.UnityEngine.Object.Instantiate(setting.enemyPrefab, spawnPos, CS.UnityEngine.Quaternion.identity)
+    local ai = enemyObj:GetComponent(typeof(CS.EnemyAI))
+    if ai == nil then
+        CS.UnityEngine.Object.Destroy(enemyObj)
+        CS.UnityEngine.Debug.LogError("Boss 预制体缺少 EnemyAI")
+        return
+    end
+
+    ai.enemyId = mgr.allEnemies.Count
+    ai.currentHp = setting.maxHp
+    ai.maxHp = setting.maxHp
+    ai.patrolSpeed = setting.patrolSpeed
+    ai.chaseSpeed = setting.chaseSpeed
+    ai.damage = setting.damage
+    ai.waypoints = mgr.globalWaypoints
+    ai.isDead = false
+
+    mgr.allEnemies:Add(ai)
+    bossSpawned = true
+    CS.UnityEngine.Debug.Log("LoadingCanvas2 加载完成，Boss 已在 BossPoint 生成")
+end
+
+-- ① 开局生成敌人时：临时把 Boss 的 spawnCount 设为 0，跳过 Boss
+util.hotfix_ex(CS.EnemyManager, 'StartAsHost', function(self)
+    local bossSetting = findBossSetting(self)
+    local savedCount = 0
+    if bossSetting ~= nil then
+        savedCount = bossSetting.spawnCount
+        bossSetting.spawnCount = 0
+    end
+
+    self:StartAsHost()
+
+    if bossSetting ~= nil then
+        bossSetting.spawnCount = savedCount
+    end
+end)
+
+-- ========== 小地图关卡指引 Key1>Disc1>Key2>Disc2>out ==========
+xlua.private_accessible(CS.InteractiveMechanism)
+
+local QuestGuide = {
+    steps = { "Key1", "Key1Item", "Key2", "Disc2", "out" },
+    stepIndex = 1,
+    markerRect = nil,
+    dashRects = {},
+    dashCount = 14,
+    outReachDist = 3,
+    active = false,
+}
+
+local function getMiniMap()
+    return CS.MiniMapManager.Instance
+end
+
+-- 世界坐标 -> 小地图 RawImage 本地坐标（与 MiniMapManager 一致）
+local function worldToMinimapLocal(worldPos, cam, rawRect)
+    local vp = cam:WorldToViewportPoint(worldPos)
+    if vp.z < 0 then return nil end
+    local x = math.max(0, math.min(1, vp.x))
+    local y = math.max(0, math.min(1, vp.y))
+    local lx = (x - 0.5) * rawRect.width
+    local ly = (y - 0.5) * rawRect.height
+    lx = math.max(-rawRect.width * 0.5, math.min(rawRect.width * 0.5, lx))
+    ly = math.max(-rawRect.height * 0.5, math.min(rawRect.height * 0.5, ly))
+    return CS.UnityEngine.Vector2(lx, ly)
+end
+
+local function getLocalPlayerTransform()
+    local gm = CS.GameManager.instance
+    if gm == nil then return nil end
+    local uname = CS.PhotonManager.Instance.CurrentUsername
+    if uname == nil or uname == "" then return nil end
+    local dict = gm.AllPlayers
+    if dict:ContainsKey(uname) then
+        return dict[uname].transform
+    end
+    return nil
+end
+
+local function getCurrentTargetWorldPos()
+    local qm = getQuestMgr()
+    if qm == nil or qm.currentStep > CS.QuestProgressManager.MaxStep then
+        return nil
+    end
+    local name = qm:GetCurrentTargetName()
+    if name == nil or name == "" then return nil end
+    local go = CS.UnityEngine.GameObject.Find(name)
+    if go == nil then
+        CS.UnityEngine.Debug.LogWarning("[QuestGuide] 找不到场景点: " .. name)
+        return nil
+    end
+    return go.transform.position
+end
+
+local function createUiDot(parent, size, color, name)
+    local go = CS.UnityEngine.GameObject(name)
+    go.transform:SetParent(parent, false)
+    local rt = go:AddComponent(typeof(CS.UnityEngine.RectTransform))
+    rt.sizeDelta = CS.UnityEngine.Vector2(size, size)
+    rt.anchorMin = CS.UnityEngine.Vector2(0.5, 0.5)
+    rt.anchorMax = CS.UnityEngine.Vector2(0.5, 0.5)
+    rt.pivot = CS.UnityEngine.Vector2(0.5, 0.5)
+    local img = go:AddComponent(typeof(CS.UnityEngine.UI.Image))
+    img.color = color
+    img.raycastTarget = false
+    return rt
+end
+
+function QuestGuide.EnsureUi()
+    local mm = getMiniMap()
+    if mm == nil or mm.miniMapRawImage == nil then return false end
+    local parent = mm.miniMapRawImage.transform
+
+    if QuestGuide.markerRect == nil then
+        QuestGuide.markerRect = createUiDot(parent, 14, CS.UnityEngine.Color(1, 0.85, 0, 1), "QuestTargetMarker")
+    end
+
+    while #QuestGuide.dashRects < QuestGuide.dashCount do
+        local rt = createUiDot(parent, 5, CS.UnityEngine.Color(1, 1, 1, 0.85), "QuestDash_" .. (#QuestGuide.dashRects + 1))
+        QuestGuide.dashRects[#QuestGuide.dashRects + 1] = rt
+    end
+    return true
+end
+
+function QuestGuide.UpdateVisual()
+    if not QuestGuide.active then return end
+    if not QuestGuide.EnsureUi() then return end
+
+    local mm = getMiniMap()
+    local cam = mm.miniMapCamera
+    local rawRect = mm.miniMapRawImage.rectTransform.rect
+    local playerTf = getLocalPlayerTransform()
+    local targetPos = getCurrentTargetWorldPos()
+
+    if playerTf == nil or targetPos == nil then
+        if QuestGuide.markerRect ~= nil then
+            QuestGuide.markerRect.gameObject:SetActive(false)
+        end
+        for _, rt in ipairs(QuestGuide.dashRects) do
+            rt.gameObject:SetActive(false)
+        end
+        return
+    end
+
+    local from = worldToMinimapLocal(playerTf.position, cam, rawRect)
+    local to = worldToMinimapLocal(targetPos, cam, rawRect)
+    if from == nil or to == nil then return end
+
+    QuestGuide.markerRect.gameObject:SetActive(true)
+    QuestGuide.markerRect.anchoredPosition = to
+
+    local dx = to.x - from.x
+    local dy = to.y - from.y
+    local dist = math.sqrt(dx * dx + dy * dy)
+    local dashLen = 8
+    local gapLen = 6
+    local step = dashLen + gapLen
+    local idx = 1
+
+    if dist > 1 then
+        for d = dashLen * 0.5, dist, step do
+            if idx > #QuestGuide.dashRects then break end
+            local t = d / dist
+            local rt = QuestGuide.dashRects[idx]
+            rt.gameObject:SetActive(true)
+            rt.anchoredPosition = CS.UnityEngine.Vector2(from.x + dx * t, from.y + dy * t)
+            idx = idx + 1
+        end
+    end
+    for i = idx, #QuestGuide.dashRects do
+        QuestGuide.dashRects[i].gameObject:SetActive(false)
+    end
+end
+
+function QuestGuide.Advance(reason)
+    if QuestGuide.stepIndex > #QuestGuide.steps then return end
+    local old = QuestGuide.steps[QuestGuide.stepIndex]
+    QuestGuide.stepIndex = QuestGuide.stepIndex + 1
+    local nextName = QuestGuide.steps[QuestGuide.stepIndex] or "完成"
+    CS.UnityEngine.Debug.Log(string.format("[QuestGuide] %s 完成(%s) -> 下一步: %s", old, reason, nextName))
+    if QuestGuide.stepIndex > #QuestGuide.steps then
+        QuestGuide.active = false
+        QuestGuide.UpdateVisual()
+    end
+end
+
+function QuestGuide.CheckOutReach()
+    local qm = getQuestMgr()
+    if qm == nil or qm.currentStep ~= 5 then return end
+    -- 到达 out 不再 Advance，撤离由 SyncEvacuationSuccess 推进
+end
+
+function QuestGuide.Reset()
+    QuestGuide.stepIndex = 1
+    QuestGuide.active = true
+    QuestGuide.UpdateVisual()
+    CS.UnityEngine.Debug.Log("[QuestGuide] 关卡指引已重置")
+end
+
+util.hotfix_ex(CS.PlayerManager2, 'OnPickItem', function(self, itemData)
+    self:OnPickItem(itemData)
+
+    -- Quest 同步任务
+    local qm = getQuestMgr()
+    if qm ~= nil and itemData.itemType == CS.ItemType.Key and qm.currentStep == 1 then
+        qm:TryRequestAdvance()
+    end
+
+    -- QuestGuide 小地图（暂时保留旧逻辑）
+    if QuestGuide.active and itemData.itemType == CS.ItemType.Key then
+        if QuestGuide.stepIndex == 1 then
+            QuestGuide.Advance("拾取Key1")
+        elseif QuestGuide.stepIndex == 3 then
+            QuestGuide.Advance("拾取Key2")
+        end
+    end
+end)
+-- ① 每帧刷新小地图指引
+-- ========== 联机小地图：其他玩家白点 ==========
+util.hotfix_ex(CS.MiniMapManager, 'Update', function(self)
+    -- 禁用旧箭头刷新，改用白点（可选：保留旧逻辑也行，但会重复显示）
+    CS.MiniMapPlayerDotService.Tick()
+
+    -- 保留任务指引
+    QuestGuide.CheckOutReach()
+    QuestGuide.UpdateVisual()
+end)
+
+-- 旧箭头系统不再使用（避免和 white dot 重叠）
+util.hotfix_ex(CS.MiniMapManager, 'AddPlayerArrow', function(self, userName)
+    -- no-op
+end)
+
+util.hotfix_ex(CS.MiniMapManager, 'RemovePlayerArrow', function(self, userName)
+    -- 白点由 Tick 自动清理，这里留空即可
+end)
+
+-- ② 步骤1/3：拾取钥匙
+-- ========== 剧情 proximity 弹窗 Key1 / Disc1 ==========
+xlua.private_accessible(CS.PlayerManager2)
+xlua.private_accessible(CS.ItemPickup)
+
+local StoryPopup = {
+    TIP_PICK_KEY1 = "按E键拾取权限卡",
+    TIP_PLACE_DISC1 = "按F键放置",
+    TIP_DISC1_SUCCESS = "机关已激活！前方闸机开启",
+    showingPlaceTip = false,
+}
+
+local function getVideoPopupMgr()
+    return CS.UnityEngine.Object.FindObjectOfType(typeof(CS.VideoPopupMgr))
+end
+
+local function isLocalPlayer(pm)
+    if pm == nil then return false end
+    local uname = CS.PhotonManager.Instance.CurrentUsername
+    return uname ~= nil and uname ~= "" and pm.username == uname
+end
+
+local function playerHoldingKey(pm)
+    if pm.currentHeldItemIndex == nil or pm.currentHeldItemIndex < 0 then
+        return false
+    end
+    if pm.inventory == nil then return false end
+    local item = pm.inventory[pm.currentHeldItemIndex]
+    return item ~= nil and item.itemType == CS.ItemType.Key
+end
+
+-- Key1：进入拾取范围显示 E 提示
+util.hotfix_ex(CS.ItemPickup, 'OnTriggerEnter', function(self, other)
+    self:OnTriggerEnter(other)
+
+    if QuestGuide.stepIndex ~= 1 then return end
+    if self.itemData == nil or self.itemData.itemType ~= CS.ItemType.Key then return end
+
+    local pm = other:GetComponent(typeof(CS.PlayerManager2))
+    if not isLocalPlayer(pm) then return end
+
+    local vpm = getVideoPopupMgr()
+    if vpm ~= nil then
+        vpm:ShowPopup(StoryPopup.TIP_PICK_KEY1)
+    end
+end)
+
+-- Key1：离开范围关闭提示
+util.hotfix_ex(CS.ItemPickup, 'OnTriggerExit', function(self, other)
+    self:OnTriggerExit(other)
+
+    local pm = other:GetComponent(typeof(CS.PlayerManager2))
+    if not isLocalPlayer(pm) then return end
+
+    local vpm = getVideoPopupMgr()
+    if vpm ~= nil then
+        vpm:HidePopup()
+    end
+end)
+
+-- Key1：拾取后关闭提示
+util.hotfix_ex(CS.ItemPickup, 'PickUpItem', function(self)
+    self:PickUpItem()
+    local vpm = getVideoPopupMgr()
+    if vpm ~= nil then
+        vpm:HidePopup()
+    end
+end)
+
+-- Disc1：靠近且手持钥匙时显示 F 提示
+util.hotfix_ex(CS.PlayerManager2, 'Update', function(self)
+    self:Update()
+
+    if not isLocalPlayer(self) then return end
+    if QuestGuide.stepIndex ~= 2 then
+        if StoryPopup.showingPlaceTip then
+            local vpm = getVideoPopupMgr()
+            if vpm ~= nil then vpm:HidePopup() end
+            StoryPopup.showingPlaceTip = false
+        end
+        return
+    end
+
+    local station = self.currentNearStation
+    local shouldShow = station ~= nil and isDisc1Station(station) and playerHoldingKey(self)
+    local vpm = getVideoPopupMgr()
+
+    if shouldShow then
+        if vpm ~= nil and not StoryPopup.showingPlaceTip then
+            vpm:ShowPopup(StoryPopup.TIP_PLACE_DISC1)
+            StoryPopup.showingPlaceTip = true
+        end
+    else
+        if StoryPopup.showingPlaceTip and vpm ~= nil then
+            vpm:HidePopup()
+            StoryPopup.showingPlaceTip = false
+        end
+    end
+end)
+
+-- ③ 步骤2：Disc1 放置 + 成功剧情弹窗
+util.hotfix_ex(CS.PlacementStation, 'OnItemPlaced', function(self, itemData)
+    self:OnItemPlaced(itemData)
+
+    local isDisc1 = isDisc1Station(self)
+
+    -- Quest 同步任务
+    local qm = getQuestMgr()
+    if qm ~= nil and qm.currentStep == 2 and isDisc1 then
+        qm:TryRequestAdvance()
+    end
+
+    -- StoryPopup 剧情
+    if isDisc1 then
+        StoryPopup.showingPlaceTip = false
+        local vpm = getVideoPopupMgr()
+        if vpm ~= nil then
+            vpm:HidePopup()
+            showTimedStoryPopup(vpm, StoryPopup.TIP_DISC1_SUCCESS)
+        end
+    end
+
+    -- QuestGuide 小地图
+    if QuestGuide.active and QuestGuide.stepIndex == 2 and isDisc1 then
+        QuestGuide.Advance("Disc1放置")
+    end
+end)
+-- ④ 步骤4：Disc2 加载完成（合并到你已有的 Boss hotfix 里，不要写两份）
+local _origOnLoadComplete = function(self) self:OnLoadComplete() end
+
+-- Disc2 加载完成：只跑 C# 原逻辑，不推进 Quest 任务4（任务4已在 Key2 触发时完成）
+local function onInteractiveLoadComplete(self)
+    self:OnLoadComplete()
+
+   end
+
+-- QuestGuide 模块加载完成后，再绑定场景回调
+local onGameSceneLoaded = function(scene, loadMode)
+    if scene.buildIndex == 1 then
+        BGM.Play()
+        QuestGuide.Reset()
+        local qm = getQuestMgr()
+        if qm ~= nil then qm:RefreshTaskUI() end
+    end
+end
+-- 替换原来只有 BGM 的监听
+SceneManager.sceneLoaded("-", onSceneLoaded)
+SceneManager.sceneLoaded("+", onGameSceneLoaded)
+
+-- 若热更加载时已经在 Game 场景，立刻初始化一次
+local activeScene = SceneManager.GetActiveScene()
+if activeScene.buildIndex == 1 then
+    QuestGuide.Reset()
+    local qm = getQuestMgr()
+    if qm ~= nil then qm:RefreshTaskUI() end
+end
+
+-- ========== 玩家射击：音效 + 粒子==========
+xlua.private_accessible(CS.PlayerManager2)
+
+util.hotfix_ex(CS.PlayerManager2, 'Shoot', function(self)
+    local anim = self.gameObject:GetComponent(typeof(CS.UnityEngine.Animator))
+    if anim ~= nil then
+        anim:SetTrigger("Shoot")
+    end
+
+    if self.shootPoint == nil then
+        CS.UnityEngine.Debug.LogError("shootPoint未设置，无法射击")
+        return
+    end
+
+    local shootOrigin = self.shootPoint.position
+    local shootDir = self.shootPoint.forward
+
+    -- 音效 + 粒子
+    CS.PlayerShootFxService.PlayAt(shootOrigin, shootDir)
+
+    -- 子弹
+    local bullet = CS.UnityEngine.Object.Instantiate(
+        self.bulletPrefab,
+        shootOrigin,
+        CS.UnityEngine.Quaternion.LookRotation(shootDir))
+
+    local bulletScript = bullet:GetComponent(typeof(CS.Bullet))
+    if bulletScript ~= nil then
+        bulletScript.ownerUsername = CS.PhotonManager.instance.CurrentUsername
+        bulletScript.damage = 25
+    end
+
+    -- 网络同步（C# 里做 XML 序列化）
+    CS.PlayerShootSyncHelper.BroadcastShoot(
+        shootOrigin,
+        shootDir,
+        CS.PhotonManager.instance.CurrentUsername)
+
+    CS.UnityEngine.Debug.Log("[ShootFx] 本地射击 FX 已播放")
+end)
+
+util.hotfix_ex(CS.GameManager, 'OnSyncShoot', function(self, shootDataStr)
+    CS.PlayerShootSyncHelper.HandleOnSyncShoot(self, shootDataStr)
+end)
+
+-- ========== 敌人死亡：Burst_sharp 特效 ==========
+xlua.private_accessible(CS.EnemyAI)
+
+util.hotfix_ex(CS.EnemyAI, 'ApplyDeathVisual', function(self)
+    if self.deathVisualApplied then return end
+
+    -- 死亡特效
+    CS.EnemyDeathFxService.PlayBurstSharp(self.transform.position)
+
+    -- 原 ApplyDeathVisual 逻辑（热更后需自己写回）
+    self.deathVisualApplied = true
+
+    if self.anim ~= nil then
+        self.anim:SetTrigger("Die")
+    end
+    if self.controller ~= nil then
+        self.controller.enabled = false
+    end
+
+    local col = self:GetComponent(typeof(CS.UnityEngine.Collider))
+    if col ~= nil then
+        col.enabled = false
+    end
+end)
+
+-- ========== Boss 苏醒吼叫（联机同步）==========
+local bossRoarPlayed = false
+
+local function getBossRoarPos()
+    local bossPoint = CS.UnityEngine.GameObject.Find("BossPoint")
+    if bossPoint ~= nil then
+        return bossPoint.transform.position
+    end
+    -- 兜底：若 Boss 已同步出来，用 Boss 位置
+    local em = CS.EnemyManager.Instance
+    if em ~= nil then
+        local boss = em:FindEnemyById(CS.EnemyManager.BOSS_ENEMY_ID)
+        if boss ~= nil then
+            return boss.transform.position
+        end
+    end
+    return CS.UnityEngine.Vector3.zero
+end
+
+util.hotfix_ex(CS.EnemyManager, 'OnSyncBossSpawn', function(self)
+    if bossRoarPlayed then return end
+    bossRoarPlayed = true
+
+    CS.BossRoarFxService.PlayAt(getBossRoarPos())
+    CS.UnityEngine.Debug.Log("[BossRoar] Boss 苏醒吼叫（全员同步）")
+end)
+
+-- 重新进 Game 场景时允许再播一次
+SceneManager.sceneLoaded("+", function(scene, loadMode)
+    if scene.name == "Game" then
+        bossRoarPlayed = false
+    end
+end)
+
+xlua.private_accessible(CS.FixedTurretEnemyAI)
+
+-- Host 本地死亡
+util.hotfix_ex(CS.FixedTurretEnemyAI, 'Die', function(self)
+    CS.EnemyDeathFxService.PlayBurstSharp(self.transform.position)
+
+    self.isDead = true
+    if self.animator ~= nil then
+        self.animator:SetTrigger("Die")
+    end
+    CS.UnityEngine.Object.Destroy(self.gameObject, 3)
+end)
+
+-- 客户端同步死亡
+util.hotfix_ex(CS.FixedTurretEnemyAI, 'UpdateFromSync', function(self, newHp, dead, pos, rotY, animState)
+    if self.isDead and not dead then return end
+
+    local wasDead = self.isDead
+
+    self.syncedRotY = rotY
+    if not self.isHost then
+        self.transform.rotation = CS.UnityEngine.Quaternion.Euler(0, rotY, 0)
+    end
+
+    if math.abs(self.currentHp - newHp) > 0.01 then
+        self.currentHp = newHp
+        if self.hpSlider ~= nil then
+            self.hpSlider.value = newHp
+        end
+    end
+
+    if self.animator ~= nil and animState ~= self.lastSyncedAnimState then
+        if dead or animState == 4 then
+            self.animator:SetTrigger("Die")
+        elseif animState == 1 then
+            self.animator:SetTrigger("Shoot")
+        elseif animState == 2 then
+            self.animator:SetTrigger("Hit")
+        end
+        self.lastSyncedAnimState = animState
+    end
+
+    if dead and not wasDead then
+        CS.EnemyDeathFxService.PlayBurstSharp(self.transform.position)
+        self.isDead = true
+        if self.animator ~= nil then
+            self.animator:SetTrigger("Die")
+        end
+        CS.UnityEngine.Object.Destroy(self.gameObject, 3)
+    end
+end)
+
+-- ========== Boss 攻击：Burst_sharp 特效（联机同步）==========
+-- 若前面已有 xlua.private_accessible(CS.EnemyAI) 可省略下一行
+xlua.private_accessible(CS.EnemyAI)
+
+local BOSS_ID = CS.EnemyManager.BOSS_ENEMY_ID
+
+local function playBossAttackFx(self)
+    -- 在 Boss 前方稍高一点，避免特效陷地
+    local pos = self.transform.position
+        + self.transform.forward * 0.8
+        + CS.UnityEngine.Vector3.up * 1.0
+    CS.EnemyDeathFxService.PlayBurstSharp(pos)
+end
+
+-- ① Host：Boss 本地 AI 攻击时播特效
+util.hotfix_ex(CS.EnemyAI, 'AttackTarget', function(self)
+    if self.targetPlayer == nil then return end
+    if CS.UnityEngine.Time.time - self.lastAttackTime < self.attackCooldown then return end
+
+    self:FaceTarget(self.targetPlayer.position)
+    self.isAttacking = true
+    self.lastAttackTime = CS.UnityEngine.Time.time
+
+    -- 仅 Boss 播攻击特效
+    if self.enemyId == BOSS_ID then
+        playBossAttackFx(self)
+    end
+
+    if self.anim ~= nil then
+        self.anim:SetTrigger("Attack")
+    end
+
+    local targetPm = self.targetPlayer:GetComponent(typeof(CS.PlayerManager2))
+    if targetPm ~= nil and targetPm.username ~= nil and targetPm.username ~= "" then
+        local data = CS.System.Collections.Generic.Dictionary(CS.System.Byte, CS.System.Object)()
+        data:Add(CS.System.Convert.ToByte(CS.Common.ParameterCode.Username), targetPm.username)
+        data:Add(CS.System.Convert.ToByte(CS.Common.ParameterCode.Damage), self.damage)
+        data:Add(CS.System.Convert.ToByte(CS.Common.ParameterCode.Attacker), "Enemy")
+        CS.PhotonManager.Instance.Peer:OpCustom(
+            CS.System.Convert.ToByte(CS.Common.OperationCode.EnemyAttackPlayer), data, true)
+        if CS.PhotonManager.Instance.IsHost and targetPm ~= nil then
+            targetPm:TakeDamage(self.damage, "Enemy")
+        end
+    end
+
+    if self.controller ~= nil then
+        self.controller:SimpleMove(CS.UnityEngine.Vector3.zero)
+    end
+    if self.anim ~= nil then
+        self.anim:SetBool("IsMoving", false)
+        self.anim:SetFloat("Speed", 0)
+    end
+end)
+
+-- ② 客户端：收到攻击动画同步时播特效
+util.hotfix_ex(CS.EnemyAI, 'ApplySyncedAnimState', function(self, animState, moveSpeed)
+    if self.enemyId == BOSS_ID and animState == 2 then
+        playBossAttackFx(self)
+    end
+
+    if self.anim == nil then return end
+
+    if animState == 1 then
+        self.anim:SetBool("IsMoving", true)
+        self.anim:SetFloat("Speed", moveSpeed > 0.01 and moveSpeed or self.patrolSpeed)
+    elseif animState == 2 then
+        self.anim:SetTrigger("Attack")
+        self.anim:SetBool("IsMoving", false)
+        self.anim:SetFloat("Speed", 0)
+    elseif animState == 3 then
+        self.anim:SetTrigger("Hit")
+    elseif animState == 4 then
+        self.anim:SetTrigger("Die")
+        self.anim:SetBool("IsMoving", false)
+        self.anim:SetFloat("Speed", 0)
+    else
+        self.anim:SetBool("IsMoving", false)
+        self.anim:SetFloat("Speed", 0)
+    end
+end)
+
+-- ========== Game 场景：SettingBtn / SettingPanel / exitBtn ==========
+-- ========== Game 场景：SettingBtn / SettingPanel / exitBtn（修复版）==========
+local GameSettingUI = {
+    bound = false,
+}
+
+-- 不要用 GameObject.Find("Canvas")，遍历所有 Canvas 找带 SettingBtn 的那个
+local function findGameCanvasTransform()
+    local canvases = CS.UnityEngine.Object.FindObjectsOfType(typeof(CS.UnityEngine.Canvas))
+    if canvases == nil then return nil end
+
+    for i = 0, canvases.Length - 1 do
+        local c = canvases[i]
+        if c ~= nil and c.transform:Find("SettingBtn") ~= nil then
+            CS.UnityEngine.Debug.Log("[SettingUI] 找到游戏 Canvas: " .. c.gameObject.name)
+            return c.transform
+        end
+    end
+    return nil
+end
+
+local function findSettingPanel(canvasTf)
+    local panel = canvasTf:Find("SettingPanel")
+    if panel ~= nil then return panel end
+    return canvasTf:Find("Image")
+end
+
+function GameSettingUI.Bind()
+    if GameSettingUI.bound then return end
+
+    local canvasTf = findGameCanvasTransform()
+    if canvasTf == nil then
+        CS.UnityEngine.Debug.LogWarning("[SettingUI] 找不到含 SettingBtn 的 Canvas")
+        return
+    end
+
+    local settingBtnTf = canvasTf:Find("SettingBtn")
+    local settingPanelTf = findSettingPanel(canvasTf)
+    if settingBtnTf == nil then
+        CS.UnityEngine.Debug.LogWarning("[SettingUI] 找不到 SettingBtn")
+        return
+    end
+    if settingPanelTf == nil then
+        CS.UnityEngine.Debug.LogWarning("[SettingUI] 找不到 SettingPanel")
+        return
+    end
+
+    local settingBtn = settingBtnTf:GetComponent(typeof(CS.UnityEngine.UI.Button))
+    if settingBtn == nil then
+        CS.UnityEngine.Debug.LogWarning("[SettingUI] SettingBtn 缺少 Button 组件")
+        return
+    end
+
+    settingPanelTf.gameObject:SetActive(false)
+
+    -- 先绑 SettingBtn（不依赖 exitBtn）
+    settingBtn.onClick:RemoveAllListeners()
+    settingBtn.onClick:AddListener(function()
+        settingPanelTf.gameObject:SetActive(true)
+        CS.UnityEngine.Debug.Log("[SettingUI] 打开 SettingPanel")
+    end)
+
+    -- 再绑 exitBtn（可选，没有也能打开面板）
+    local exitBtnTf = settingPanelTf:Find("exitBtn")
+    if exitBtnTf ~= nil then
+        local exitBtn = exitBtnTf:GetComponent(typeof(CS.UnityEngine.UI.Button))
+        if exitBtn ~= nil then
+            exitBtn.onClick:RemoveAllListeners()
+            exitBtn.onClick:AddListener(function()
+                CS.UnityEngine.Debug.Log("[SettingUI] 玩家请求退出")
+                settingPanelTf.gameObject:SetActive(false)
+                CS.GameSettingService.RequestExitGame()
+            end)
+        else
+            CS.UnityEngine.Debug.LogWarning("[SettingUI] exitBtn 无 Button 组件")
+        end
+    else
+        CS.UnityEngine.Debug.LogWarning("[SettingUI] 未找到 exitBtn，仅支持打开面板")
+    end
+    -- CancelBtn：只关闭面板，不退出游戏
+    local cancelBtnTf = settingPanelTf:Find("CancelBtn")
+    if cancelBtnTf ~= nil then
+        local cancelBtn = cancelBtnTf:GetComponent(typeof(CS.UnityEngine.UI.Button))
+        if cancelBtn ~= nil then
+            cancelBtn.onClick:RemoveAllListeners()
+            cancelBtn.onClick:AddListener(function()
+                settingPanelTf.gameObject:SetActive(false)
+                CS.UnityEngine.Debug.Log("[SettingUI] 关闭 SettingPanel")
+            end)
+        else
+            CS.UnityEngine.Debug.LogWarning("[SettingUI] CancelBtn 无 Button 组件")
+        end
+    else
+        CS.UnityEngine.Debug.LogWarning("[SettingUI] SettingPanel 下找不到 CancelBtn")
+    end
+    GameSettingUI.bound = true
+    CS.UnityEngine.Debug.Log("[SettingUI] Game 设置 UI 绑定完成")
+end
+
+-- 延迟一帧再绑，避免场景刚加载时 Find 失败
+local function bindSettingUiDeferred()
+    local helper = CS.UnityEngine.GameObject("SettingUiBindHelper")
+    local runner = helper:AddComponent(typeof(CS.UnityEngine.MonoBehaviour))
+    -- 没有现成协程助手时，用简单延时（见下方备选）
+    GameSettingUI.bound = false
+    GameSettingUI.Bind()
+    CS.UnityEngine.Object.Destroy(helper)
+end
+
+local function onGameSettingSceneLoaded(scene, loadMode)
+    if scene.name == "Game" then
+        GameSettingUI.bound = false
+        -- 直接绑；若仍失败可改用协程延迟
+        GameSettingUI.Bind()
+    end
+end
+
+CS.UnityEngine.SceneManagement.SceneManager.sceneLoaded("+", onGameSettingSceneLoaded)
+
+local curScene = CS.UnityEngine.SceneManagement.SceneManager.GetActiveScene()
+if curScene.name == "Game" then
+    GameSettingUI.bound = false
+    GameSettingUI.Bind()
+end
+---------------------------------------------------------------- ========== 退出时清理 ==========
+function Cleanup()
+
+  -- 用 pcall 防止某个类未注入时报错
+pcall(function() SceneManager.sceneLoaded("-", onSceneLoaded) end)
+pcall(function() SceneManager.sceneLoaded("-", onGameSceneLoaded) end)
+ pcall(function()
+        xlua.hotfix(CS.VideoPopupMgr, 'ShowPopup', nil)
+    end)
+   
+pcall(function()
+    SceneManager.sceneLoaded("-", onGameSceneLoaded)
+end)
+pcall(function() xlua.hotfix(CS.UIManager, 'Start', nil) end)
+pcall(function() xlua.hotfix(CS.UIManager, 'OnHandleLogin', nil) end)
+pcall(function() xlua.hotfix(CS.UIManager, 'OnHandleDelete', nil) end)
+pcall(function() xlua.hotfix(CS.ChatManager, 'Start', nil) end)
+pcall(function() xlua.hotfix(CS.ChatManager, 'OnReceiveFriendList', nil) end)
+pcall(function() xlua.hotfix(CS.FriendItemUI, 'Setup', nil) end)
+sceneLoading = false
+gameScenePreloadOp = nil
+QuestGuide.active = false
+QuestGuide.DestroyUi()
+pcall(function() xlua.hotfix(CS.MiniMapManager, 'Update', nil) end)
+pcall(function() xlua.hotfix(CS.PlayerManager2, 'OnPickItem', nil) end)
+pcall(function() xlua.hotfix(CS.PlacementStation, 'OnItemPlaced', nil) end)
+-- InteractiveMechanism 若被合并 hotfix，这里撤销一次即可
+pcall(function() xlua.hotfix(CS.InteractiveMechanism, 'OnLoadComplete', nil) end)
+pcall(function() xlua.hotfix(CS.UIManager, 'Update', nil) end)
+pcall(function() xlua.hotfix(CS.UIManager, 'OnEnterGameBtnClick', nil) end)
+bossSpawned = false
+
+pcall(function() xlua.hotfix(CS.EnemyManager, 'StartAsHost', nil) end)
+StoryPopup.showingPlaceTip = false
+pcall(function() xlua.hotfix(CS.ItemPickup, 'OnTriggerEnter', nil) end)
+pcall(function() xlua.hotfix(CS.ItemPickup, 'OnTriggerExit', nil) end)
+pcall(function() xlua.hotfix(CS.ItemPickup, 'PickUpItem', nil) end)
+pcall(function() xlua.hotfix(CS.PlayerManager2, 'Update', nil) end)
+pcall(function() xlua.hotfix(CS.QuestProgressManager, 'Start', nil) end)
+pcall(function() xlua.hotfix(CS.QuestProgressManager, 'ApplySyncedStep', nil) end)
+pcall(function() xlua.hotfix(CS.QuestProgressManager, 'TryRequestAdvance', nil) end)
+pcall(function() xlua.hotfix(CS.QuestProgressManager, 'RefreshTaskUI', nil) end)
+pcall(function() xlua.hotfix(CS.QuestProgressManager, 'GetCurrentTargetName', nil) end)
+pcall(function() xlua.hotfix(CS.WorldSyncManager, 'OnSyncMiniGameComplete', nil) end)
+pcall(function() xlua.hotfix(CS.WorldSyncManager, 'OnSyncActivateDisc2', nil) end)
+pcall(function() xlua.hotfix(CS.VideoPopupMgr, 'OnSyncEvacuationSuccess', nil) end)
+pcall(function() xlua.hotfix(CS.ChatManager, 'CreateMessageUI', nil) end)
+    pcall(function() xlua.hotfix(CS.ChatManager, 'Start', nil) end)
+    pcall(function() xlua.hotfix(CS.ChatManager, 'OnReceiveFriendList', nil) end)
+pcall(function() xlua.hotfix(CS.PlayerManager2, 'Shoot', nil) end)
+pcall(function() xlua.hotfix(CS.GameManager, 'OnSyncShoot', nil) end)
+pcall(function() xlua.hotfix(CS.Bullet, 'OnTriggerEnter', nil) end)
+pcall(function() xlua.hotfix(CS.MiniMapManager, 'Update', nil) end)
+pcall(function() xlua.hotfix(CS.MiniMapManager, 'AddPlayerArrow', nil) end)
+pcall(function() xlua.hotfix(CS.MiniMapManager, 'RemovePlayerArrow', nil) end)
+pcall(function() CS.MiniMapPlayerDotService.Clear() end)
+pcall(function() xlua.hotfix(CS.EnemyAI, 'ApplyDeathVisual', nil) end)
+pcall(function() xlua.hotfix(CS.FixedTurretEnemyAI, 'Die', nil) end)
+pcall(function() xlua.hotfix(CS.FixedTurretEnemyAI, 'UpdateFromSync', nil) end)
+bossRoarPlayed = false
+pcall(function() xlua.hotfix(CS.EnemyManager, 'OnSyncBossSpawn', nil) end)
+pcall(function() xlua.hotfix(CS.EnemyAI, 'AttackTarget', nil) end)
+pcall(function() xlua.hotfix(CS.EnemyAI, 'ApplySyncedAnimState', nil) end)
+GameSettingUI.bound = false
+pcall(function()
+    CS.UnityEngine.SceneManagement.SceneManager.sceneLoaded("-", onGameSettingSceneLoaded)
+end)
+-- 若你 OnHandleLogin 里还有别的 hotfix，只撤销预加载相关或整段撤销
+
+    BGM.Stop()
+    if BGM.go ~= nil then
+        CS.UnityEngine.Object.Destroy(BGM.go)
+        BGM.go = nil
+        BGM.source = nil
+    end
+    CS.UnityEngine.Debug.Log("shoot.lua 清理完成")
+end
+
+CS.UnityEngine.Debug.Log("shoot.lua 热更加载完成")
